@@ -1,0 +1,168 @@
+from datetime import datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from supabase import Client, create_client
+
+from app.config import get_settings
+
+_client: Client | None = None
+
+
+def get_supabase() -> Client:
+    global _client
+    if _client is None:
+        settings = get_settings()
+        _client = create_client(settings.supabase_url, settings.supabase_service_role_key)
+    return _client
+
+
+def get_tenant_by_slug(slug: str) -> dict[str, Any] | None:
+    res = (
+        get_supabase()
+        .table("tenants")
+        .select("*")
+        .eq("slug", slug)
+        .eq("is_active", True)
+        .limit(1)
+        .execute()
+    )
+    return res.data[0] if res.data else None
+
+
+def get_tenant_services(tenant_id: str) -> list[dict[str, Any]]:
+    res = (
+        get_supabase()
+        .table("services")
+        .select("name, description, price_etb, duration_minutes")
+        .eq("tenant_id", tenant_id)
+        .eq("is_active", True)
+        .order("name")
+        .execute()
+    )
+    return res.data or []
+
+
+def get_recent_messages(tenant_id: str, external_user_id: str, limit: int = 10) -> list[dict[str, Any]]:
+    res = (
+        get_supabase()
+        .table("messages")
+        .select("role, content")
+        .eq("tenant_id", tenant_id)
+        .eq("external_user_id", external_user_id)
+        .order("id", desc=True)
+        .limit(limit)
+        .execute()
+    )
+    rows = res.data or []
+    rows.reverse()
+    return rows
+
+
+def save_message(tenant_id: str, channel: str, external_user_id: str, role: str, content: str) -> None:
+    get_supabase().table("messages").insert(
+        {
+            "tenant_id": tenant_id,
+            "channel": channel,
+            "external_user_id": external_user_id,
+            "role": role,
+            "content": content,
+        }
+    ).execute()
+
+
+def clear_messages(tenant_id: str, external_user_id: str) -> None:
+    get_supabase().table("messages").delete().eq("tenant_id", tenant_id).eq(
+        "external_user_id", external_user_id
+    ).execute()
+
+
+def get_available_slots(tenant: dict[str, Any], date_str: str) -> list[str]:
+    """Computes real open slots from tenant working_hours minus confirmed bookings."""
+    try:
+        target = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except ValueError:
+        return []
+
+    wh = tenant.get("working_hours") or {"days": [1, 2, 3, 4, 5, 6], "start": "08:30", "end": "17:30", "slot_minutes": 30}
+    allowed_days = wh.get("days", [1, 2, 3, 4, 5, 6])
+    # Python weekday: Mon=0..Sun=6 -> ISO weekday: Mon=1..Sun=7
+    if target.isoweekday() not in allowed_days:
+        return []
+
+    slot_minutes = int(wh.get("slot_minutes", 30))
+    start_dt = datetime.strptime(f"{date_str} {wh.get('start', '08:30')}", "%Y-%m-%d %H:%M")
+    end_dt = datetime.strptime(f"{date_str} {wh.get('end', '17:30')}", "%Y-%m-%d %H:%M")
+
+    # Fetch booked times for that date
+    res = (
+        get_supabase()
+        .table("appointments")
+        .select("appointment_time")
+        .eq("tenant_id", tenant["id"])
+        .eq("appointment_date", date_str)
+        .eq("status", "confirmed")
+        .execute()
+    )
+    booked = {r["appointment_time"] for r in (res.data or [])}
+
+    tz = ZoneInfo(tenant.get("timezone") or get_settings().timezone)
+    now_local = datetime.now(tz).replace(tzinfo=None)
+
+    slots: list[str] = []
+    cur = start_dt
+    while cur < end_dt:
+        t_str = cur.strftime("%H:%M")
+        if t_str not in booked and cur > now_local:
+            slots.append(t_str)
+        cur += timedelta(minutes=slot_minutes)
+    return slots
+
+
+def create_appointment(
+    tenant_id: str,
+    channel: str,
+    external_user_id: str,
+    customer_name: str,
+    phone_number: str,
+    service_name: str,
+    appointment_date: str,
+    appointment_time: str,
+    notes: str = "",
+) -> dict[str, Any]:
+    res = (
+        get_supabase()
+        .table("appointments")
+        .insert(
+            {
+                "tenant_id": tenant_id,
+                "channel": channel,
+                "external_user_id": external_user_id,
+                "customer_name": customer_name,
+                "phone_number": phone_number,
+                "service_name": service_name,
+                "appointment_date": appointment_date,
+                "appointment_time": appointment_time,
+                "status": "confirmed",
+                "notes": notes,
+            }
+        )
+        .execute()
+    )
+    return res.data[0] if res.data else {}
+
+
+def list_appointments(tenant_id: str, date_str: str | None = None, limit: int = 15) -> list[dict[str, Any]]:
+    q = (
+        get_supabase()
+        .table("appointments")
+        .select("customer_name, phone_number, service_name, appointment_date, appointment_time, status")
+        .eq("tenant_id", tenant_id)
+        .eq("status", "confirmed")
+    )
+    if date_str:
+        q = q.eq("appointment_date", date_str).order("appointment_time")
+    else:
+        q = q.order("created_at", desc=True)
+    res = q.limit(limit).execute()
+    return res.data or []
