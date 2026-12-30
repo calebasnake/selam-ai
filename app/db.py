@@ -34,7 +34,7 @@ def get_tenant_services(tenant_id: str) -> list[dict[str, Any]]:
     res = (
         get_supabase()
         .table("services")
-        .select("name, description, price_etb, duration_minutes")
+        .select("id, name, description, price_etb, duration_minutes")
         .eq("tenant_id", tenant_id)
         .eq("is_active", True)
         .order("name")
@@ -104,7 +104,7 @@ def get_available_slots(tenant: dict[str, Any], date_str: str) -> list[str]:
         .eq("status", "confirmed")
         .execute()
     )
-    booked = {r["appointment_time"] for r in (res.data or [])}
+    booked = {str(r["appointment_time"])[:5] for r in (res.data or [])}
 
     tz = ZoneInfo(tenant.get("timezone") or get_settings().timezone)
     now_local = datetime.now(tz).replace(tzinfo=None)
@@ -156,7 +156,7 @@ def list_appointments(tenant_id: str, date_str: str | None = None, limit: int = 
     q = (
         get_supabase()
         .table("appointments")
-        .select("customer_name, phone_number, service_name, appointment_date, appointment_time, status")
+        .select("id, customer_name, phone_number, service_name, appointment_date, appointment_time, status")
         .eq("tenant_id", tenant_id)
         .eq("status", "confirmed")
     )
@@ -166,3 +166,37 @@ def list_appointments(tenant_id: str, date_str: str | None = None, limit: int = 
         q = q.order("created_at", desc=True)
     res = q.limit(limit).execute()
     return res.data or []
+
+
+def list_user_appointments(tenant_id: str, external_user_id: str, limit: int = 5) -> list[dict[str, Any]]:
+    """Lists a specific customer's upcoming confirmed appointments."""
+    today = datetime.now(ZoneInfo(get_settings().timezone)).strftime("%Y-%m-%d")
+    res = (
+        get_supabase()
+        .table("appointments")
+        .select("id, customer_name, phone_number, service_name, appointment_date, appointment_time, status")
+        .eq("tenant_id", tenant_id)
+        .eq("external_user_id", external_user_id)
+        .eq("status", "confirmed")
+        .gte("appointment_date", today)
+        .order("appointment_date")
+        .order("appointment_time")
+        .limit(limit)
+        .execute()
+    )
+    return res.data or []
+
+
+def cancel_appointment(tenant_id: str, appointment_id: str, external_user_id: str) -> dict[str, Any] | None:
+    """Cancels a customer's own confirmed appointment."""
+    res = (
+        get_supabase()
+        .table("appointments")
+        .update({"status": "cancelled"})
+        .eq("id", appointment_id)
+        .eq("tenant_id", tenant_id)
+        .eq("external_user_id", external_user_id)
+        .eq("status", "confirmed")
+        .execute()
+    )
+    return res.data[0] if res.data else None

@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -13,6 +13,7 @@ from app.db import (
     get_tenant_services,
     save_message,
 )
+from app.eth_time import format_eth_date_am, format_eth_time_am
 from app.rag import get_genai_client, search_knowledge_base
 
 
@@ -29,6 +30,12 @@ def _build_system_prompt(
 ) -> str:
     tz = ZoneInfo(tenant.get("timezone") or get_settings().timezone)
     now = datetime.now(tz)
+    today_date = now.date()
+    tomorrow_date = today_date + timedelta(days=1)
+
+    today_eth = format_eth_date_am(today_date)
+    tomorrow_eth = format_eth_date_am(tomorrow_date)
+    now_eth_time = format_eth_time_am(now.strftime("%H:%M"))
 
     services_block = "\n".join(
         f"- {s['name']}: {s['price_etb']} ETB ({s['duration_minutes']} min) — {s['description']}"
@@ -40,8 +47,10 @@ def _build_system_prompt(
     ) or "None retrieved for this message."
 
     return f"""You are the official AI Receptionist for {tenant['name']} ({tenant['industry']}).
-Current local date: {now.strftime('%Y-%m-%d')} ({now.strftime('%A')}), current time: {now.strftime('%H:%M')} EAT (UTC+3).
-Use this exact date to resolve words like "today" / "ዛሬ" / "har'a" or "tomorrow" / "ነገ" / "bor".
+EXACT VERIFIED DATE & TIME (NEVER calculate or guess the Ethiopian date yourself — copy these verbatim!):
+- Today (ዛሬ / har'a): {today_date.strftime('%Y-%m-%d')} ({today_date.strftime('%A')}) | {today_eth}
+- Tomorrow (ነገ / bor): {tomorrow_date.strftime('%Y-%m-%d')} ({tomorrow_date.strftime('%A')}) | {tomorrow_eth}
+- Current time (አሁን): {now_eth_time} EAT (UTC+3)
 
 TENANT CONTEXT:
 {tenant.get('system_prompt', '')}
@@ -54,14 +63,14 @@ RETRIEVED KNOWLEDGE BASE EVIDENCE (RAG):
 
 CORE BEHAVIOR & SAFETY GUARDRAILS:
 1. Language Match: ALWAYS reply in the exact language the customer used — Amharic (አማርኛ), Afaan Oromoo, or English.
-2. Tone: Warm, respectful, concise, like a real Ethiopian clinic receptionist (short readable paragraphs or bullet points).
+2. Tone: Warm, respectful, concise, like a real Ethiopian clinic receptionist (short readable paragraphs or clean bullet points).
 3. Grounding: NEVER invent prices, doctor names, or promises not listed in Official Services or Retrieved Knowledge Base Evidence. Use `search_kb` if you need extra policy/FAQ details.
-4. Safety Boundary: NEVER diagnose medical conditions or prescribe medication. For severe pain, emergencies, bleeding, or complex clinical questions, advise urgent in-person care and call `escalate_to_human`.
+4. Safety Boundary: NEVER diagnose medical conditions or prescribe medication. For non-dental medical pain, emergencies, severe bleeding, or complex clinical questions, advise urgent in-person care with the right doctor and call `escalate_to_human`.
 5. Ethiopian Time Rule (VERY IMPORTANT):
-   - When the user writes in Amharic/Ethiopian time, convert it to 24-hour international time (EAT UTC+3) by adding 6 hours:
-     * ከጠዋቱ 1=07:00, 2=08:00, 3=09:00, 4=10:00, 5=11:00, 6=12:00
-     * ከሰዓት 7=13:00, 8=14:00, 9=15:00, 10=16:00, 11=17:00, 12=18:00
-   - When replying in Amharic, write both clearly (e.g. "ከጠዋቱ 4:00 ሰዓት (10:00 AM)").
+   - Convert Amharic/Ethiopian time to 24h EAT (UTC+3):
+     * ከጠዋቱ: 1=07:00, 2=08:00, 3=09:00, 4=10:00, 5=11:00
+     * ከሰዓት: 6=12:00, 7=13:00, 8=14:00, 9=15:00, 10=16:00, 11=17:00
+   - NEVER write "AM" for afternoon hours like 14:30 or 15:00! Always copy the exact `eth_time` labels returned by `check_available_slots` (e.g. `ከሰዓት 8:30 (14:30)`).
 6. Booking Workflow:
    - IMMEDIATELY call `check_available_slots` for the requested date before answering about availability. NEVER guess availability and NEVER say "please wait while I check".
    - To complete a booking, collect: customer_name, phone_number, service_name, appointment_date (YYYY-MM-DD), appointment_time (HH:MM 24h).
@@ -93,8 +102,20 @@ def run_receptionist_agent(
     def check_available_slots(date: str) -> dict[str, Any]:
         """Check available open appointment times for a given YYYY-MM-DD date."""
         slots = get_available_slots(tenant, date)
-        print(f"🟢 TOOL CALLED: check_available_slots({date}) -> {len(slots)} slots | first5={slots[:5]}")
-        return {"date": date, "available_slots": slots, "count": len(slots)}
+        try:
+            g_date = datetime.strptime(date, "%Y-%m-%d").date()
+            eth_date = format_eth_date_am(g_date)
+        except ValueError:
+            eth_date = date
+        formatted_slots = [
+            {"time_24h": s, "eth_time": format_eth_time_am(s)} for s in slots
+        ]
+        return {
+            "date": date,
+            "ethiopian_date": eth_date,
+            "available_slots": formatted_slots,
+            "count": len(slots),
+        }
 
     def book_appointment(
         customer_name: str,
@@ -104,14 +125,15 @@ def run_receptionist_agent(
         appointment_time: str,
     ) -> dict[str, Any]:
         """Book a confirmed appointment after checking slot availability."""
-        print(f"🟢 TOOL CALLED: book_appointment({customer_name}, {appointment_date}, {appointment_time})")
+        clean_time = appointment_time.strip()[:5]
         open_slots = get_available_slots(tenant, appointment_date)
-        if appointment_time not in open_slots:
-            print(f"🔴 SLOT NOT OPEN: {appointment_time} | open={open_slots[:5]}")
+        if clean_time not in open_slots:
             return {
                 "ok": False,
-                "error": f"Slot {appointment_time} on {appointment_date} is not available.",
-                "available_slots": open_slots[:10],
+                "error": f"Slot {clean_time} on {appointment_date} is not available.",
+                "available_slots": [
+                    {"time_24h": s, "eth_time": format_eth_time_am(s)} for s in open_slots[:10]
+                ],
             }
         try:
             row = create_appointment(
@@ -122,31 +144,38 @@ def run_receptionist_agent(
                 phone_number=phone_number,
                 service_name=service_name,
                 appointment_date=appointment_date,
-                appointment_time=appointment_time,
+                appointment_time=clean_time,
             )
+            try:
+                eth_date = format_eth_date_am(datetime.strptime(appointment_date, "%Y-%m-%d").date())
+            except ValueError:
+                eth_date = appointment_date
+            eth_time = format_eth_time_am(clean_time)
             alerts.append(
                 f"🔔 *New Appointment — {tenant['name']}*\n"
                 f"👤 *Name:* {customer_name}\n"
                 f"📞 *Phone:* {phone_number}\n"
                 f"🦷 *Service:* {service_name}\n"
-                f"📅 *Date:* {appointment_date}  ⏰ *Time:* {appointment_time}\n"
-                f"💬 *Channel:* {channel} (`{external_user_id}`)"
+                f"📅 *Date:* {eth_date} ({appointment_date})\n"
+                f"⏰ *Time:* {eth_time}\n"
+                f"💬 *Channel:* {channel}"
             )
-            print("✅ APPOINTMENT SAVED TO SUPABASE!")
-            return {"ok": True, "appointment": row}
+            return {
+                "ok": True,
+                "ethiopian_date": eth_date,
+                "eth_time": eth_time,
+                "appointment": row,
+            }
         except Exception as exc:
-            print(f"🔴 DB ERROR: {exc}")
             return {"ok": False, "error": f"Could not save appointment: {exc}"}
 
     def search_kb(query: str) -> dict[str, Any]:
         """Search the clinic's verified FAQ, policy, and treatment knowledge base."""
-        print(f"🟢 TOOL CALLED: search_kb({query})")
         hits = search_knowledge_base(tenant_id, query, match_count=4)
         return {"results": [{"title": h.get("title"), "content": h.get("content")} for h in hits]}
 
     def escalate_to_human(reason: str, customer_summary: str) -> dict[str, Any]:
         """Notify a human receptionist to take over for urgent or complex questions."""
-        print(f"🟢 TOOL CALLED: escalate_to_human({reason})")
         alerts.append(
             f"⚠️ *Human Handoff Needed — {tenant['name']}*\n"
             f"📌 *Reason:* {reason}\n"
