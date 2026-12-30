@@ -287,12 +287,15 @@
     <section id="panel-appointments" class="panel active">
       <div class="panel-head">
         <h2>ቀጠሮዎች (Appointments)</h2>
-        <select id="statusFilter" onchange="renderAppointments()">
+        <div class="controls">
+          <button class="btn-primary btn-sm" onclick="sendReminders()">🔔 Send Tomorrow's Reminders</button>
+          <select id="statusFilter" onchange="renderAppointments()">
           <option value="all">All statuses</option>
           <option value="confirmed">Confirmed</option>
           <option value="completed">Completed</option>
           <option value="cancelled">Cancelled</option>
         </select>
+        </div>
       </div>
       <div class="table-wrap">
         <table>
@@ -448,6 +451,22 @@
           </td>
         </tr>
       `).join("");
+    }
+
+    async function sendReminders() {
+      toast("Sending tomorrow's reminders...");
+      const res = await fetch(`/api/v1/admin/${encodeURIComponent(slug())}/reminders/send`, {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({})
+      });
+      if (res.ok) {
+        const d = await res.json();
+        toast(`Sent ${d.sent} reminder(s), skipped ${d.skipped} (${d.eth_date || d.target_date})`);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast(err.detail || "Failed to send reminders");
+      }
     }
 
     async function setApptStatus(id, status) {
