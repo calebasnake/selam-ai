@@ -1,3 +1,5 @@
+import html
+import re
 from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -10,12 +12,31 @@ from app.db import (
     cancel_appointment,
     clear_messages,
     get_available_slots,
+    get_supabase,
     get_tenant_services,
     list_appointments,
     list_user_appointments,
     save_message,
 )
 from app.eth_time import format_eth_date_am, format_eth_time_am
+
+
+def _md_to_tg_html(text: str) -> str:
+    """Converts common Gemini Markdown (**bold**, *bullet*, `code`) into clean Telegram HTML."""
+    escaped = html.escape(text or "")
+    # Convert markdown bullet lines '* item' or '- item' -> '• item'
+    escaped = re.sub(r"^[ \t]*[\*\-][ \t]+", "• ", escaped, flags=re.MULTILINE)
+    # **bold** -> <b>bold</b>
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped, flags=re.DOTALL)
+    # *bold/emphasis* (used in our own templates) -> <b>...</b>
+    escaped = re.sub(r"(?<!\w)\*([^\*\n]+?)\*(?!\w)", r"<b>\1</b>", escaped)
+    # `code` -> <code>code</code>
+    escaped = re.sub(r"`([^`\n]+?)`", r"<code>\1</code>", escaped)
+    return escaped
+
+
+def _strip_tags(text: str) -> str:
+    return re.sub(r"<[^>]+>", "", text)
 
 
 async def _tg_post(bot_token: str, method: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -30,14 +51,19 @@ async def _tg_send(
     chat_id: str,
     text: str,
     reply_markup: dict[str, Any] | None = None,
-) -> None:
-    payload: dict[str, Any] = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}
+) -> bool:
+    html_text = _md_to_tg_html(text)
+    payload: dict[str, Any] = {"chat_id": chat_id, "text": html_text, "parse_mode": "HTML"}
     if reply_markup:
         payload["reply_markup"] = reply_markup
     res = await _tg_post(bot_token, "sendMessage", payload)
-    if not res.get("ok"):
-        payload.pop("parse_mode", None)
-        await _tg_post(bot_token, "sendMessage", payload)
+    if res.get("ok"):
+        return True
+    # Safe plain-text fallback
+    payload.pop("parse_mode", None)
+    payload["text"] = _strip_tags(html_text)
+    res2 = await _tg_post(bot_token, "sendMessage", payload)
+    return bool(res2.get("ok"))
 
 
 async def _tg_answer_callback(bot_token: str, callback_query_id: str, text: str = "") -> None:
@@ -84,6 +110,82 @@ def _share_phone_keyboard() -> dict[str, Any]:
     }
 
 
+async def send_due_reminders(tenant: dict[str, Any], target_date: str | None = None) -> dict[str, Any]:
+    """Sends duplicate-safe Telegram reminders for confirmed appointments on target_date (default: tomorrow)."""
+    settings = get_settings()
+    bot_token = tenant.get("telegram_bot_token") or settings.telegram_bot_token
+    if not bot_token:
+        return {"ok": False, "error": "Telegram bot token not configured", "sent": 0, "skipped": 0}
+
+    tz = ZoneInfo(tenant.get("timezone") or settings.timezone)
+    if not target_date:
+        target_date = (datetime.now(tz).date() + timedelta(days=1)).isoformat()
+
+    res = (
+        get_supabase()
+        .table("appointments")
+        .select("id, external_user_id, channel, customer_name, service_name, appointment_date, appointment_time")
+        .eq("tenant_id", tenant["id"])
+        .eq("appointment_date", target_date)
+        .eq("status", "confirmed")
+        .execute()
+    )
+    rows = res.data or []
+    try:
+        eth_date = format_eth_date_am(datetime.strptime(target_date, "%Y-%m-%d").date())
+    except ValueError:
+        eth_date = target_date
+
+    sent = 0
+    skipped = 0
+    for r in rows:
+        chat_id = str(r.get("external_user_id") or "")
+        if r.get("channel") != "telegram" or not chat_id.isdigit():
+            skipped += 1
+            continue
+
+        marker = f"[REMINDER_SENT:{r['id']}:{target_date}]"
+        dup = (
+            get_supabase()
+            .table("messages")
+            .select("id")
+            .eq("tenant_id", tenant["id"])
+            .eq("external_user_id", chat_id)
+            .eq("content", marker)
+            .limit(1)
+            .execute()
+        )
+        if dup.data:
+            skipped += 1
+            continue
+
+        eth_time = format_eth_time_am(str(r.get("appointment_time", ""))[:5])
+        msg = (
+            f"🔔 *የቀጠሮ ማስታወሻ — {tenant['name']}*\n\n"
+            f"ሰላም *{r.get('customer_name', '')}*፣ ለነገ የተያዘዎትን ቀጠሮ እናስታውስዎታለን፦\n"
+            f"• 🦷 *አገልግሎት:* {r.get('service_name')}\n"
+            f"• 📅 *ቀን:* {eth_date}\n"
+            f"• ⏰ *ሰዓት:* {eth_time}\n\n"
+            "እባክዎ በጊዜ ይገኙ — መሰረዝ ከፈለጉ ከታች ያለውን ቁልፍ ይጠቀሙ።"
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ እመጣለሁ (Confirm)", "callback_data": f"rem_ok:{r['id']}"},
+                    {"text": "❌ ሰርዝ (Cancel)", "callback_data": f"cancel:{r['id']}"},
+                ]
+            ]
+        }
+        ok = await _tg_send(bot_token, chat_id, msg, markup)
+        if ok:
+            save_message(tenant["id"], "telegram", chat_id, "model", marker)
+            sent += 1
+        else:
+            skipped += 1
+
+    return {"ok": True, "target_date": target_date, "eth_date": eth_date, "sent": sent, "skipped": skipped, "total": len(rows)}
+
+
 async def _send_welcome(bot_token: str, chat_id: str, tenant: dict[str, Any]) -> None:
     welcome = (
         f"እንኳን ወደ *{tenant['name']}* በደህና መጡ! 🦷✨\n\n"
@@ -117,7 +219,7 @@ async def _handle_services_menu(bot_token: str, chat_id: str, tenant: dict[str, 
     lines = [f"🦷 *{tenant['name']} — አገልግሎቶች እና ዋጋ*", "━━━━━━━━━━━━━━"]
     for s in services:
         price = f"{int(float(s['price_etb'])):,}"
-        lines.append(f"• *{s['name']}* — {price} ETB ({s['duration_minutes']} ደቂቃ)\n  _{s.get('description', '')}_")
+        lines.append(f"• *{s['name']}* — {price} ETB ({s['duration_minutes']} ደቂቃ)\n  {s.get('description', '')}")
     markup = {
         "inline_keyboard": [
             [{"text": "📅 አሁን ቀጠሮ ያዝ", "callback_data": "menu:book"}],
@@ -217,7 +319,6 @@ async def _handle_time_selected(
     eth_date = format_eth_date_am(datetime.strptime(date_str, "%Y-%m-%d").date())
     eth_time = format_eth_time_am(time_24h)
 
-    # Save structured selection into conversation history so the AI immediately knows it!
     save_message(
         tenant["id"],
         "telegram",
@@ -238,7 +339,7 @@ async def _handle_time_selected(
         f"• 🦷 *አገልግሎት:* {svc['name']}\n"
         f"• 📅 *ቀን:* {eth_date}\n"
         f"• ⏰ *ሰዓት:* {eth_time}\n\n"
-        "ቀጠሮዎን ለማረጋገጥ እባክዎ **ሙሉ ስምዎን** እና **ስልክ ቁጥርዎን** ይጻፉ (ወይም ከታች ያለውን **📲 ስልክ ቁጥር ላክ** ቁልፍ ይንኩ)።"
+        "ቀጠሮዎን ለማረጋገጥ እባክዎ *ሙሉ ስምዎን* እና *ስልክ ቁጥርዎን* ይጻፉ (ወይም ከታች ያለውን *📲 ስልክ ቁጥር ላክ* ቁልፍ ይንኩ)።"
     )
     await _tg_send(bot_token, chat_id, msg, _share_phone_keyboard())
 
@@ -310,7 +411,6 @@ async def handle_telegram_update(tenant: dict[str, Any], update: dict[str, Any])
     if not bot_token:
         return
 
-    # 1. Handle Inline Keyboard Button clicks (callback_query)
     cb = update.get("callback_query")
     if cb:
         cb_id = cb.get("id", "")
@@ -349,6 +449,10 @@ async def handle_telegram_update(tenant: dict[str, Any], update: dict[str, Any])
                     f"👤 *Customer:* {user_name}\n"
                     f"💬 *Telegram Chat ID:* `{chat_id}`",
                 )
+        elif data.startswith("rem_ok:"):
+            await _tg_send(bot_token, chat_id, "✅ እናመሰግናለን! በቀጠሮዎ ሰዓት በጉጉት እንጠብቃለን።", _main_menu_keyboard())
+            if admin_chat_id:
+                await _tg_send(bot_token, admin_chat_id, f"✅ *Patient Confirmed Attendance*\n👤 {user_name} (`{chat_id}`)")
         elif data.startswith("book_svc:"):
             svc_idx = int(data.split(":")[1])
             await _handle_date_picker(bot_token, chat_id, tenant, svc_idx)
@@ -375,7 +479,6 @@ async def handle_telegram_update(tenant: dict[str, Any], update: dict[str, Any])
                 await _tg_send(bot_token, chat_id, "ቀጠሮው ቀድሞ ተሰርዟል ወይም አልተገኘም።", _main_menu_keyboard())
         return
 
-    # 2. Handle normal text / contact / voice messages
     msg = update.get("message")
     if not msg:
         return
@@ -402,7 +505,6 @@ async def handle_telegram_update(tenant: dict[str, Any], update: dict[str, Any])
         await _tg_send(bot_token, chat_id, "ውይይቱ ታድሷል! / Conversation reset.", _main_menu_keyboard())
         return
 
-    # Admin-only schedule commands
     if admin_chat_id and chat_id == admin_chat_id:
         if text == "/today":
             tz = ZoneInfo(tenant.get("timezone") or settings.timezone)
