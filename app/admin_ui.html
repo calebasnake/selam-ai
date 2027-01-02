@@ -282,6 +282,7 @@
       <button class="tab active" onclick="switchTab('appointments', this)">📅 Appointments / ቀጠሮዎች</button>
       <button class="tab" onclick="switchTab('services', this)">🦷 Services & Prices / ዋጋ</button>
       <button class="tab" onclick="switchTab('knowledge', this)">🧠 AI Knowledge (RAG)</button>
+      <button class="tab" onclick="switchTab('clinics', this)">🏥 Clinics / አዲስ ክሊኒክ</button>
     </div>
 
     <section id="panel-appointments" class="panel active">
@@ -358,6 +359,49 @@
         <div class="empty">No knowledge documents loaded yet.</div>
       </div>
     </section>
+
+    <section id="panel-clinics" class="panel">
+      <div class="panel-head">
+        <h2>🏥 Multi-Tenant Clinics &amp; Onboarding (አዲስ ክሊኒክ መጨመሪያ)</h2>
+      </div>
+      <form class="form-grid" onsubmit="createClinic(event)">
+        <input id="newClinicName" required placeholder="Clinic Name (e.g. Birhan Eye Clinic)" oninput="autoSlug(this.value)" />
+        <input id="newClinicSlug" required placeholder="URL slug (e.g. birhan-eye)" />
+        <select id="newClinicIndustry">
+          <option value="dental_clinic">Dental Clinic (5 starter services)</option>
+          <option value="eye_clinic">Eye Clinic (4 starter services)</option>
+          <option value="dermatology_clinic">Dermatology / Skin Clinic (4 starter services)</option>
+          <option value="general_clinic">General Clinic (3 starter services)</option>
+        </select>
+        <input id="newClinicStart" type="time" value="08:30" title="Opening time" />
+        <input id="newClinicEnd" type="time" value="17:30" title="Closing time" />
+        <input id="newClinicSlot" type="number" min="15" max="90" step="5" value="30" placeholder="Slot (min)" />
+        <input id="newClinicBotToken" type="password" placeholder="Telegram Bot Token (optional)" />
+        <input id="newClinicAdminId" type="text" placeholder="Admin Chat ID (optional)" />
+        <textarea id="newClinicPrompt" placeholder="Clinic address, landmark, doctors, or special instructions (used by AI receptionist)..."></textarea>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:#475569;">
+          <input id="newClinicSeed" type="checkbox" checked /> Auto-add starter ETB services
+        </label>
+        <button class="btn-primary" type="submit">+ Create Clinic</button>
+      </form>
+      <div id="newClinicResult" style="display:none;margin-bottom:16px;padding:14px;border-radius:12px;background:#ecfdf5;border:1px solid #a7f3d0;font-size:13px;"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Clinic</th>
+              <th>Slug</th>
+              <th>Industry</th>
+              <th>Hours</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="clinicsBody">
+            <tr><td colspan="5" class="empty">Load dashboard to see all clinics.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
   </main>
 
   <div id="toast" class="toast"></div>
@@ -417,6 +461,7 @@
         renderAppointments();
         renderServices();
         renderKnowledge();
+        loadClinics();
       } catch (e) {
         toast("Network error loading dashboard");
       }
@@ -608,6 +653,87 @@
       } else {
         toast("Failed to delete document");
       }
+    }
+
+
+    function autoSlug(name) {
+      const s = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+      document.getElementById("newClinicSlug").value = s;
+    }
+
+    async function loadClinics() {
+      const res = await fetch("/api/v1/admin/tenants", { headers: headers() });
+      if (!res.ok) return;
+      const data = await res.json();
+      const rows = data.tenants || [];
+      const tbody = document.getElementById("clinicsBody");
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="5" class="empty">No clinics found.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map(t => {
+        const wh = t.working_hours || {};
+        return `
+          <tr>
+            <td><strong>${esc(t.name)}</strong></td>
+            <td><code>${esc(t.slug)}</code></td>
+            <td>${esc(String(t.industry || "").replace("_", " "))}</td>
+            <td>${esc(wh.start || "08:30")} – ${esc(wh.end || "17:30")}</td>
+            <td><button class="btn-ghost btn-sm" onclick="openClinic('${esc(t.slug)}')">Open Dashboard</button></td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    function openClinic(s) {
+      document.getElementById("slugInput").value = s;
+      loadOverview();
+      document.querySelector(".tab").click();
+      toast(`Switched to ${s}`);
+    }
+
+    async function createClinic(e) {
+      e.preventDefault();
+      const body = {
+        name: document.getElementById("newClinicName").value.trim(),
+        slug: document.getElementById("newClinicSlug").value.trim(),
+        industry: document.getElementById("newClinicIndustry").value,
+        start_time: document.getElementById("newClinicStart").value || "08:30",
+        end_time: document.getElementById("newClinicEnd").value || "17:30",
+        slot_minutes: Number(document.getElementById("newClinicSlot").value || 30),
+        telegram_bot_token: document.getElementById("newClinicBotToken").value.trim() || null,
+        admin_chat_id: document.getElementById("newClinicAdminId").value.trim() || null,
+        system_prompt: document.getElementById("newClinicPrompt").value.trim(),
+        seed_default_services: document.getElementById("newClinicSeed").checked
+      };
+      const res = await fetch("/api/v1/admin/tenants", {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify(body)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast(data.detail || "Could not create clinic");
+        return;
+      }
+      e.target.reset();
+      document.getElementById("newClinicStart").value = "08:30";
+      document.getElementById("newClinicEnd").value = "17:30";
+      document.getElementById("newClinicSlot").value = "30";
+      document.getElementById("newClinicSeed").checked = true;
+
+      const box = document.getElementById("newClinicResult");
+      box.style.display = "block";
+      box.innerHTML = `
+        <strong>✅ Created ${esc(data.tenant.name)}</strong> (${esc(data.tenant.services_seeded)} starter services added)<br>
+        <div style="margin-top:6px;">
+          <strong>Telegram Webhook URL:</strong> <code>${esc(data.webhook_url)}</code><br>
+          <strong>Web Chat API URL:</strong> <code>${esc(data.chat_api_url)}</code>
+        </div>
+        <button class="btn-primary btn-sm" style="margin-top:8px;" onclick="openClinic('${esc(data.tenant.slug)}')">Open ${esc(data.tenant.name)}</button>
+      `;
+      toast(`Clinic '${data.tenant.slug}' created!`);
+      loadClinics();
     }
 
     // Restore saved settings and auto-load

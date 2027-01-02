@@ -3,6 +3,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import re
+
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
@@ -11,6 +13,8 @@ from app.agent import run_receptionist_agent
 from app.config import get_settings
 from app.db import (
     create_service,
+    create_tenant_with_defaults,
+    list_tenants_admin,
     delete_knowledge_doc,
     delete_service,
     get_tenant_by_slug,
@@ -22,12 +26,12 @@ from app.db import (
 )
 from app.eth_time import format_eth_date_am, format_eth_time_am
 from app.rag import ingest_document
-from app.telegram_handler import handle_telegram_update
+from app.telegram_handler import handle_telegram_update, send_due_reminders
 
 app = FastAPI(
     title="Selam AI — Receptionist & RAG SaaS",
     description="Multi-tenant trilingual (Amharic, Afaan Oromoo, English) AI receptionist powered by FastAPI, Gemini Function Calling, and Supabase pgvector.",
-    version="1.1.0",
+    version="1.2.0",
 )
 
 ADMIN_UI_PATH = Path(__file__).parent / "admin_ui.html"
@@ -60,6 +64,24 @@ class ServiceUpdateRequest(BaseModel):
     duration_minutes: int | None = None
     description: str | None = None
     is_active: bool | None = None
+
+
+class TenantCreateRequest(BaseModel):
+    name: str
+    slug: str
+    industry: str = "dental_clinic"
+    system_prompt: str = ""
+    start_time: str = "08:30"
+    end_time: str = "17:30"
+    slot_minutes: int = 30
+    days: list[int] = [1, 2, 3, 4, 5, 6]
+    telegram_bot_token: str | None = None
+    admin_chat_id: str | None = None
+    seed_default_services: bool = True
+
+
+class ReminderTriggerRequest(BaseModel):
+    target_date: str | None = None
 
 
 def _verify_admin_key(x_admin_key: str) -> None:
@@ -138,6 +160,57 @@ async def add_knowledge(
 
 # ---------------- Admin Dashboard APIs ----------------
 
+
+@app.get("/api/v1/admin/tenants")
+async def admin_list_tenants(
+    x_admin_key: str = Header(default=""),
+) -> dict[str, Any]:
+    _verify_admin_key(x_admin_key)
+    return {"tenants": list_tenants_admin(limit=50)}
+
+
+@app.post("/api/v1/admin/tenants")
+async def admin_create_tenant(
+    body: TenantCreateRequest,
+    request: Request,
+    x_admin_key: str = Header(default=""),
+) -> dict[str, Any]:
+    _verify_admin_key(x_admin_key)
+    clean_slug = re.sub(r"[^a-z0-9-]+", "-", body.slug.strip().lower()).strip("-")
+    if not clean_slug or len(clean_slug) < 2:
+        raise HTTPException(status_code=400, detail="Please enter a valid slug (letters, numbers, hyphens).")
+    if get_tenant_by_slug(clean_slug):
+        raise HTTPException(status_code=409, detail=f"Clinic slug '{clean_slug}' already exists.")
+
+    working_hours = {
+        "days": [d for d in body.days if 1 <= d <= 7] or [1, 2, 3, 4, 5, 6],
+        "start": body.start_time.strip()[:5] or "08:30",
+        "end": body.end_time.strip()[:5] or "17:30",
+        "slot_minutes": max(10, min(120, int(body.slot_minutes or 30))),
+    }
+    try:
+        created = create_tenant_with_defaults(
+            slug=clean_slug,
+            name=body.name,
+            industry=body.industry,
+            system_prompt=body.system_prompt,
+            working_hours=working_hours,
+            telegram_bot_token=body.telegram_bot_token,
+            admin_chat_id=body.admin_chat_id,
+            seed_default_services=body.seed_default_services,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not create clinic: {exc}")
+
+    base_url = str(request.base_url).rstrip("/")
+    return {
+        "ok": True,
+        "tenant": created,
+        "webhook_url": f"{base_url}/webhook/telegram/{clean_slug}",
+        "chat_api_url": f"{base_url}/api/v1/tenants/{clean_slug}/chat",
+    }
+
+
 @app.get("/api/v1/admin/{tenant_slug}/overview")
 async def admin_overview(
     tenant_slug: str,
@@ -181,6 +254,21 @@ async def admin_overview(
         "services": services,
         "knowledge": docs,
     }
+
+
+@app.post("/api/v1/admin/{tenant_slug}/reminders/send")
+async def admin_send_reminders(
+    tenant_slug: str,
+    body: ReminderTriggerRequest | None = None,
+    x_admin_key: str = Header(default=""),
+) -> dict[str, Any]:
+    """Triggers duplicate-safe Telegram appointment reminders for tomorrow (or a specific date)."""
+    _verify_admin_key(x_admin_key)
+    tenant = get_tenant_by_slug(tenant_slug)
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    target = body.target_date if body else None
+    return await send_due_reminders(tenant, target_date=target)
 
 
 @app.patch("/api/v1/admin/{tenant_slug}/appointments/{appointment_id}")

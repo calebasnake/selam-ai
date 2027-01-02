@@ -309,3 +309,90 @@ def delete_knowledge_doc(tenant_id: str, doc_id: str) -> bool:
         .execute()
     )
     return bool(res.data)
+
+
+DEFAULT_SERVICES_BY_INDUSTRY: dict[str, list[dict[str, Any]]] = {
+    "dental_clinic": [
+        {"name": "General Checkup", "description": "Full oral examination & treatment plan", "price_etb": 500, "duration_minutes": 30},
+        {"name": "Teeth Cleaning (Scaling & Polishing)", "description": "Professional plaque & tartar removal", "price_etb": 1500, "duration_minutes": 45},
+        {"name": "Composite Filling", "description": "Tooth-colored cavity restoration", "price_etb": 2000, "duration_minutes": 45},
+        {"name": "Simple Extraction", "description": "Safe painless tooth extraction", "price_etb": 1200, "duration_minutes": 30},
+        {"name": "Braces Consultation", "description": "Orthodontic evaluation & plan", "price_etb": 1000, "duration_minutes": 30},
+    ],
+    "eye_clinic": [
+        {"name": "Comprehensive Eye Exam", "description": "Vision check, pressure test & consultation", "price_etb": 600, "duration_minutes": 30},
+        {"name": "Prescription Glasses Fitting", "description": "Lens power measurement & frame guidance", "price_etb": 500, "duration_minutes": 30},
+        {"name": "Cataract Consultation", "description": "Specialist screening & surgery options", "price_etb": 1000, "duration_minutes": 40},
+        {"name": "Pediatric Eye Check", "description": "Gentle vision screening for children", "price_etb": 600, "duration_minutes": 30},
+    ],
+    "dermatology_clinic": [
+        {"name": "Skin Consultation", "description": "Specialist evaluation for acne, rashes, or eczema", "price_etb": 800, "duration_minutes": 30},
+        {"name": "Medical Facial / Peel", "description": "Clinical deep cleansing & skin renewal", "price_etb": 2500, "duration_minutes": 45},
+        {"name": "Mole & Spot Check", "description": "Dermatoscopy screening for skin changes", "price_etb": 1000, "duration_minutes": 30},
+        {"name": "Hair Loss Consultation", "description": "Scalp assessment & treatment plan", "price_etb": 1000, "duration_minutes": 30},
+    ],
+    "general_clinic": [
+        {"name": "General Consultation", "description": "Doctor visit & initial health assessment", "price_etb": 500, "duration_minutes": 30},
+        {"name": "Follow-up Visit", "description": "Review lab results & ongoing care", "price_etb": 300, "duration_minutes": 20},
+        {"name": "Basic Lab Screening", "description": "Essential blood pressure & routine checks", "price_etb": 800, "duration_minutes": 30},
+    ],
+}
+
+
+def list_tenants_admin(limit: int = 50) -> list[dict[str, Any]]:
+    """Lists all active clinics (never exposing bot tokens) for the admin dashboard."""
+    res = (
+        get_supabase()
+        .table("tenants")
+        .select("id, slug, name, industry, working_hours, is_active, created_at")
+        .eq("is_active", True)
+        .order("created_at", desc=True)
+        .limit(limit)
+        .execute()
+    )
+    return res.data or []
+
+
+def create_tenant_with_defaults(
+    slug: str,
+    name: str,
+    industry: str = "dental_clinic",
+    system_prompt: str = "",
+    working_hours: dict[str, Any] | None = None,
+    telegram_bot_token: str | None = None,
+    admin_chat_id: str | None = None,
+    seed_default_services: bool = True,
+) -> dict[str, Any]:
+    """Creates a new clinic tenant and optionally seeds starter ETB services."""
+    wh = working_hours or {"days": [1, 2, 3, 4, 5, 6], "start": "08:30", "end": "17:30", "slot_minutes": 30}
+    payload: dict[str, Any] = {
+        "slug": slug,
+        "name": name.strip(),
+        "industry": industry,
+        "timezone": "Africa/Addis_Ababa",
+        "working_hours": wh,
+        "system_prompt": system_prompt.strip(),
+        "is_active": True,
+    }
+    if telegram_bot_token and telegram_bot_token.strip():
+        payload["telegram_bot_token"] = telegram_bot_token.strip()
+    if admin_chat_id and admin_chat_id.strip():
+        payload["admin_chat_id"] = admin_chat_id.strip()
+
+    res = get_supabase().table("tenants").insert(payload).execute()
+    tenant = res.data[0] if res.data else {}
+    services_created = 0
+    if tenant and seed_default_services:
+        starters = DEFAULT_SERVICES_BY_INDUSTRY.get(industry, DEFAULT_SERVICES_BY_INDUSTRY["general_clinic"])
+        svc_rows = [{**s, "tenant_id": tenant["id"], "is_active": True} for s in starters]
+        get_supabase().table("services").insert(svc_rows).execute()
+        services_created = len(svc_rows)
+
+    return {
+        "id": tenant.get("id"),
+        "slug": tenant.get("slug"),
+        "name": tenant.get("name"),
+        "industry": tenant.get("industry"),
+        "working_hours": tenant.get("working_hours"),
+        "services_seeded": services_created,
+    }
